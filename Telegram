@@ -1,0 +1,260 @@
+import telebot
+from telebot import types
+import requests
+import time
+import random
+import re
+import logging
+import threading
+import urllib.parse
+
+# --- CONFIGURATION ---
+BOT_TOKEN = '9271654625:AAFwko6deYDKru99fTPDlU7SHJe5HDUA09w' 
+PROXY_API_URL = "https://api.proxyscrape.com/v2/get/proxy?protocol=http&timeout=5000&country=all" 
+
+# REPLACE THIS WITH YOUR TELEGRAM USER ID
+OWNER_ID = 123456789 
+
+ROBLOX_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+}
+
+# --- STATE MANAGEMENT ---
+class BotState:
+    def __init__(self):
+        self.cookies = []          
+        self.whitelist_users = set() 
+        self.is_spamming = False
+        self.proxy_list = []       
+        self.current_target_id = None # Store the ID of the person being spammed
+
+    def add_cookie(self, cookie_text):
+        match = re.search(r'ROBLOSECURITY=([^;]+)', cookie_text)
+        if match:
+            cookie_value = match.group(1).strip()
+            if cookie_value not in self.cookies:
+                self.cookies.append(cookie_value)
+                return True, f"Cookie added successfully. Total cookies: {len(self.cookies)}"
+            return False, "Cookie already exists."
+        
+        if len(cookie_text.strip()) > 10:
+            if cookie_text.strip() not in self.cookies:
+                self.cookies.append(cookie_text.strip())
+                return True, f"Raw cookie added. Total cookies: {len(self.cookies)}"
+            return False, "Cookie already exists or invalid."
+
+        return False, "Could not find ROBLOSECURITY cookie in the text."
+
+    def get_proxy(self):
+        if not self.proxy_list:
+            self.refresh_proxies()
+        
+        if not self.proxy_list:
+            return None
+        
+        proxy = random.choice(self.proxy_list)
+        return f"http://{proxy}"
+
+    def refresh_proxies(self):
+        try:
+            response = requests.get(PROXY_API_URL, timeout=10)
+            if response.status_code == 200:
+                lines = response.text.split('\n')
+                self.proxy_list = [line.strip() for line in lines if line.strip() and ':' in line]
+                print(f"Fetched {len(self.proxy_list)} proxies.")
+            else:
+                print("Failed to fetch proxies.")
+        except Exception as e:
+            print(f"Error fetching proxies: {e}")
+
+# Global State
+state = BotState()
+
+# Initialize Bot
+bot = telebot.TeleBot(BOT_TOKEN)
+
+# Logging
+logging.basicConfig(level=logging.INFO)
+
+def is_owner(message):
+    return message.from_user.id == OWNER_ID
+
+@bot.message_handler(commands=['start'])
+def send_welcome(message):
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.add(types.KeyboardButton("/help"))
+    kb.add(types.KeyboardButton("/whitelistlist"))
+    bot.reply_to(message, "Welcome! Use /help to see commands.", reply_markup=kb)
+
+@bot.message_handler(commands=['help'])
+def send_help(message):
+    help_text = """
+*Commands:*
+/addcookie <paste> - Add a Roblox cookie.
+/startspam <username> - Start spamming this user INSTANTLY.
+/stopspam - Stop all spam.
+/whitelist <username> - Add to whitelist (they won't be spammed if they request back).
+/unwhitelist <username> - Remove from whitelist (Owner only).
+/whitelistlist - Show who is whitelisted.
+/status - Check stats.
+"""
+    bot.reply_to(message, help_text, parse_mode="Markdown")
+
+@bot.message_handler(commands=['addcookie'])
+def handle_add_cookie(message):
+    text = message.text.replace('/addcookie', '').strip()
+    if not text:
+        bot.reply_to(message, "Usage: /addcookie <your_cookie_string>")
+        return
+    
+    success, msg = state.add_cookie(text)
+    if success:
+        bot.reply_to(message, f"✅ {msg}")
+    else:
+        bot.reply_to(message, f"❌ {msg}")
+
+@bot.message_handler(commands=['whitelist'])
+def handle_whitelist(message):
+    text = message.text.replace('/whitelist', '').strip()
+    if not text:
+        bot.reply_to(message, "Usage: /whitelist Username")
+        return
+    
+    state.whitelist_users.add(text.lower())
+    bot.reply_to(message, f"✅ Added {text} to whitelist.")
+
+@bot.message_handler(commands=['unwhitelist'])
+def handle_unwhitelist(message):
+    if not is_owner(message):
+        bot.reply_to(message, "❌ Only the owner can use this command.")
+        return
+
+    text = message.text.replace('/unwhitelist', '').strip()
+    if not text:
+        bot.reply_to(message, "Usage: /unwhitelist Username")
+        return
+    
+    if text.lower() in state.whitelist_users:
+        state.whitelist_users.remove(text.lower())
+        bot.reply_to(message, f"✅ Removed {text} from whitelist.")
+    else:
+        bot.reply_to(message, f"⚠️ {text} was not in the whitelist.")
+
+@bot.message_handler(commands=['whitelistlist'])
+def handle_whitelistlist(message):
+    if state.whitelist_users:
+        list_str = "\n".join(state.whitelist_users)
+        bot.reply_to(message, f"*Whitelisted Users:*\n{list_str}", parse_mode="Markdown")
+    else:
+        bot.reply_to(message, "No users in whitelist.")
+
+@bot.message_handler(commands=['status'])
+def handle_status(message):
+    status = f"""
+*Status:*
+Spamming: {'Yes' if state.is_spamming else 'No'}
+Cookies Loaded: {len(state.cookies)}
+Whitelisted Users: {len(state.whitelist_users)}
+Proxies Available: {len(state.proxy_list)}
+Current Target: {state.current_target_id if state.current_target_id else 'None'}
+"""
+    bot.reply_to(message, status, parse_mode="Markdown")
+
+@bot.message_handler(commands=['startspam'])
+def handle_start_spam(message):
+    if state.is_spamming:
+        bot.reply_to(message, "⚠️ Spam is already running! Use /stopspam first.")
+        return
+    
+    if not state.cookies:
+        bot.reply_to(message, "❌ No cookies loaded. Use /addcookie first.")
+        return
+
+    # Get target username
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        bot.reply_to(message, "Usage: /startspam <Roblox_Username>")
+        return
+    
+    target_username = parts[1].strip()
+    
+    # Resolve username to ID
+    bot.reply_to(message, f"🔍 Resolving username: {target_username}...")
+    target_id = resolve_username(target_username)
+    
+    if not target_id:
+        bot.reply_to(message, f"❌ Could not find user: {target_username}")
+        return
+
+    state.current_target_id = target_id
+    state.is_spamming = True
+    
+    bot.reply_to(message, f"🚀 Starting instant spam on @{target_username} (ID: {target_id}) with {len(state.cookies)} cookies!")
+    
+    # Start spam threads
+    start_spam_threads(target_id)
+
+@bot.message_handler(commands=['stopspam'])
+def handle_stop_spam(message):
+    state.is_spamming = False
+    bot.reply_to(message, "⏹️ Spam stopped.")
+
+def resolve_username(username):
+    """Fetches Roblox User ID from username."""
+    url = f"https://users.roblox.com/v1/usernames/users"
+    params = {
+        "usernames": username,
+        "excludeBannedUsers": "true"
+    }
+    try:
+        resp = requests.get(url, params=params, timeout=10)
+        data = resp.json()
+        if "data" in data and len(data["data"]) > 0:
+            return data["data"][0]["id"]
+    except Exception as e:
+        print(f"Error resolving username: {e}")
+    return None
+
+def start_spam_threads(target_id):
+    """Spawns one thread per cookie to spam instantly."""
+    for cookie in state.cookies:
+        t = threading.Thread(target=spam_single_cookie, args=(cookie, target_id))
+        t.start()
+
+def spam_single_cookie(cookie, target_id):
+    """Main loop for a single cookie."""
+    while state.is_spamming:
+        # Get proxy
+        proxy_url = state.get_proxy()
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+
+        try:
+            url = f"https://friends.roblox.com/v1/users/{target_id}/send-request"
+            headers = ROBLOX_HEADERS.copy()
+            headers['Cookie'] = f"ROBLOSECURITY={cookie}"
+            
+            # Send request
+            resp = requests.post(url, headers=headers, proxies=proxies, timeout=5)
+            
+            if resp.status_code == 200:
+                # Success
+                pass
+            elif resp.status_code == 403:
+                # Cookie expired or IP banned
+                print(f"Cookie failed (403): {cookie[:10]}...")
+                # Optional: remove bad cookie
+                if cookie in state.cookies:
+                    state.cookies.remove(cookie)
+            else:
+                print(f"Error {resp.status_code}: {resp.text[:100]}")
+                
+        except Exception as e:
+            # Proxy error or network issue
+            pass
+            
+        # Small delay to avoid hitting API too hard, but keep it fast
+        time.sleep(0.5)
+
+if __name__ == '__main__':
+    print("Bot is running...")
+    bot.infinity_polling()
